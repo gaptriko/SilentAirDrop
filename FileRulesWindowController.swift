@@ -607,7 +607,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func cancel() {
-        window?.close()
+        window?.performClose(nil)
     }
 
     @objc private func openGitHub() {

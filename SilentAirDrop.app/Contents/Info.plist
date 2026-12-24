@@ -13,11 +13,17 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.1</string>
+    <string>1.2</string>
+    <key>CFBundleVersion</key>
+    <string>1.2</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>SilentAirDrop uses Apple Events to close Finder Downloads windows when Accessibility control is unavailable.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>SilentAirDrop monitors your Downloads folder to detect newly received AirDrop files and apply your Finder rules.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

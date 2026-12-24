@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/platform-macOS_13.0+-blue.svg)](https://developer.apple.com/macos/)
 [![Language](https://img.shields.io/badge/language-Swift_5.9-orange.svg)](https://developer.apple.com/swift/)
-[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+![License](https://img.shields.io/badge/license-MIT-green.svg)
 [![X (Twitter)](https://img.shields.io/badge/X-%40gaptriko-black.svg?style=flat&logo=x&logoColor=white)](https://x.com/gaptriko)
 
 A lightweight macOS menu bar utility that prevents the annoying Finder "Downloads" window from auto-opening and stealing focus after receiving files via AirDrop.
@@ -37,15 +37,15 @@ Every time you receive a file via AirDrop, macOS forces Finder to open the `Down
 >
 > **To fix this, run this command in Terminal:**
 > ```bash
-> xattr -d com.apple.quarantine /Applications/SilentAirDrop.app
+> xattr -dr com.apple.quarantine /Applications/SilentAirDrop.app
 > ```
 
-4. Follow the prompts to grant **Accessibility** permissions (required to manage Finder focus) and allow access to the **Downloads** folder (required to detect incoming files).
+4. Follow the prompts to grant **Accessibility** permissions (required to manage Finder focus) and allow access to the **Downloads** folder (required to detect incoming files). If Accessibility is unavailable, macOS may also prompt for **Automation** permission so SilentAirDrop can close Finder Downloads windows via Apple Events.
 
 ### Method 2: Install via Terminal One-Liner
 
 ```bash
-curl -sL https://raw.githubusercontent.com/gaptriko/SilentAirDrop/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/gaptriko/SilentAirDrop/main/install.sh | bash
 ```
 
 ### Method 3: Build from Source

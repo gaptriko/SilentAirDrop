@@ -27,14 +27,18 @@ class SilentAirDropApp: NSObject, NSApplicationDelegate {
     private var isEnabled = true
     private var lastValidApp: NSRunningApplication?
     private let downloadsPath: URL
+    private let resolvedDownloadsPath: String
     private var lastFileChangeTime: Date = Date.distantPast
     private var recentDownloadCandidates: [String: RecentDownloadCandidate] = [:]
     private var knownDownloadPaths = Set<String>()
     private var hasInitializedDownloadSnapshot = false
+    private var hasStartedMonitoring = false
     private var eventStream: FSEventStreamRef?
     private var fileBehaviorPolicy: FileBehaviorPolicy
     private var settingsWindowController: SettingsWindowController?
     private var finderEvaluationGeneration = 0
+    private var ignoredActivation: (pid: pid_t, until: Date)?
+    private let appleScriptQueue = DispatchQueue(label: "com.gaptriko.silentairdrop.applescript", qos: .userInitiated)
     private let fileChangeWindow: TimeInterval = 5.0
     private let transferBatchQuietPeriod: TimeInterval = 0.5
     
@@ -43,28 +47,25 @@ class SilentAirDropApp: NSObject, NSApplicationDelegate {
     private let kHideIconKey = "SilentAirDropHideIcon"
     
     override init() {
-        downloadsPath = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
+        let downloadsURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+        downloadsPath = downloadsURL
+        resolvedDownloadsPath = downloadsURL.resolvingSymlinksInPath().standardizedFileURL.path
         fileBehaviorPolicy = FileBehaviorPolicy.load()
         super.init()
         
         isEnabled = UserDefaults.standard.object(forKey: kEnabledKey) as? Bool ?? true
         
-        applySystemTweaks()
         setupNotificationObservers()
     }
 
     deinit {
         tearDownFSEvents()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
     
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        showWelcomeAndRequestPermissions()
-        initializeDownloadSnapshot()
-        setupFSEvents()
-        // Close the snapshot-to-stream gap: anything created while the stream
-        // was being installed is recovered here and later event callbacks dedupe it.
-        rescanDownloadsForNewCandidates(detectedAt: Date())
         
         // Hiding the icon lasts until the next launch, which guarantees a
         // recovery path without requiring Terminal or deleting preferences.
@@ -72,50 +73,64 @@ class SilentAirDropApp: NSObject, NSApplicationDelegate {
             UserDefaults.standard.set(false, forKey: kHideIconKey)
         }
         setupMenuBar()
-    }
-    
-    private func applySystemTweaks() {
-        if !UserDefaults.standard.bool(forKey: "SystemTweaksV2") {
-            let script = "defaults write com.apple.spaces \"app-bindings\" -dict-add \"com.apple.finder\" \"All\" && killall Dock"
-            let task = Process()
-            task.launchPath = "/bin/zsh"
-            task.arguments = ["-c", script]
-            do {
-                try task.run()
-            } catch {
-                print("Failed to run system tweaks: \(error)")
+
+        let isTrusted = AXIsProcessTrusted()
+        let welcomeKey = "WelcomeShownV3"
+        if !isTrusted && !UserDefaults.standard.bool(forKey: welcomeKey) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.showWelcomeAlert(welcomeKey: welcomeKey)
+                self.startDownloadMonitoringIfNeeded()
+                self.promptForAccessibilityIfNeeded()
             }
-            UserDefaults.standard.set(true, forKey: "SystemTweaksV2")
+        } else {
+            startDownloadMonitoringIfNeeded()
+            if !isTrusted {
+                promptForAccessibilityIfNeeded()
+            }
         }
     }
 
-    private func showWelcomeAndRequestPermissions() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
-        let isTrusted = AXIsProcessTrustedWithOptions(options as CFDictionary)
-        let welcomeKey = "WelcomeShownV3"
-        
-        if !isTrusted && !UserDefaults.standard.bool(forKey: welcomeKey) {
-            _ = try? FileManager.default.contentsOfDirectory(at: downloadsPath, includingPropertiesForKeys: nil)
-            
-            let alert = NSAlert()
-            alert.messageText = "Welcome to SilentAirDrop! 🚀"
-            alert.informativeText = """
-            To keep your workflow uninterrupted, SilentAirDrop needs two simple permissions:
-            
-            1. Access to the Downloads folder (to detect new files).
-            2. Accessibility permissions (to prevent Finder from stealing focus).
-            
-            Click 'Let's Go!' and follow the system prompts.
-            """
-            alert.addButton(withTitle: "Let's Go!")
-            
-            if let icon = NSApp.applicationIconImage {
-                alert.icon = icon
-            }
-            
-            alert.runModal()
-            UserDefaults.standard.set(true, forKey: welcomeKey)
+    func applicationWillTerminate(_ notification: Notification) {
+        tearDownFSEvents()
+    }
+
+    private func startDownloadMonitoringIfNeeded() {
+        guard !hasStartedMonitoring else {
+            return
         }
+        hasStartedMonitoring = true
+        initializeDownloadSnapshot()
+        setupFSEvents()
+        // Close the snapshot-to-stream gap: anything created while the stream
+        // was being installed is recovered here and later event callbacks dedupe it.
+        rescanDownloadsForNewCandidates(detectedAt: Date())
+    }
+
+    private func showWelcomeAlert(welcomeKey: String) {
+        let alert = NSAlert()
+        alert.messageText = "Welcome to SilentAirDrop! 🚀"
+        alert.informativeText = """
+        To keep your workflow uninterrupted, SilentAirDrop needs two simple permissions:
+        
+        1. Access to the Downloads folder (to detect new files).
+        2. Accessibility permissions (to prevent Finder from stealing focus).
+        
+        Click 'Let's Go!' and follow the system prompts.
+        """
+        alert.addButton(withTitle: "Let's Go!")
+        
+        if let icon = NSApp.applicationIconImage {
+            alert.icon = icon
+        }
+        
+        alert.runModal()
+        UserDefaults.standard.set(true, forKey: welcomeKey)
+    }
+
+    private func promptForAccessibilityIfNeeded() {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
     }
     
     private func setupMenuBar() {
@@ -139,7 +154,7 @@ class SilentAirDropApp: NSObject, NSApplicationDelegate {
     
     private func updateMenu() {
         let menu = NSMenu()
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2"
         menu.addItem(NSMenuItem(title: "SilentAirDrop v\(version)", action: nil, keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
         
@@ -369,6 +384,10 @@ class SilentAirDropApp: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func canonicalDownloadURL(for fileName: String) -> URL {
+        return URL(fileURLWithPath: resolvedDownloadsPath).appendingPathComponent(fileName)
+    }
+
     private func initializeDownloadSnapshot() {
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: downloadsPath,
@@ -377,12 +396,12 @@ class SilentAirDropApp: NSObject, NSApplicationDelegate {
             return
         }
 
-        knownDownloadPaths = Set(urls.map { $0.standardizedFileURL.path })
+        knownDownloadPaths = Set(urls.map { canonicalDownloadURL(for: $0.lastPathComponent).path })
         hasInitializedDownloadSnapshot = true
     }
 
     private func setupFSEvents() {
-        let pathString = downloadsPath.path
+        let pathString = resolvedDownloadsPath
         let context = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
         var eventContext = FSEventStreamContext(version: 0, info: context, retain: nil, release: nil, copyDescription: nil)
         let paths = [pathString] as CFArray
@@ -390,6 +409,7 @@ class SilentAirDropApp: NSObject, NSApplicationDelegate {
         let streamFlags = UInt32(kFSEventStreamCreateFlagFileEvents)
             | UInt32(kFSEventStreamCreateFlagUseCFTypes)
             | UInt32(kFSEventStreamCreateFlagNoDefer)
+            | UInt32(kFSEventStreamCreateFlagWatchRoot)
 
         guard let stream = FSEventStreamCreate(nil, { (_, clientCallBackInfo, numEvents, eventPaths, eventFlags, _) in
             guard let clientCallBackInfo else {
@@ -445,7 +465,6 @@ class SilentAirDropApp: NSObject, NSApplicationDelegate {
         flags: [FSEventStreamEventFlags],
         detectedAt: Date
     ) {
-        lastFileChangeTime = detectedAt
         pruneRecentDownloadCandidates(at: detectedAt)
 
         let eventCount = min(paths.count, flags.count)
@@ -454,6 +473,7 @@ class SilentAirDropApp: NSObject, NSApplicationDelegate {
         let droppedEventFlags = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs)
             | FSEventStreamEventFlags(kFSEventStreamEventFlagUserDropped)
             | FSEventStreamEventFlags(kFSEventStreamEventFlagKernelDropped)
+            | FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged)
         var needsRescan = false
 
         for index in 0..<eventCount {
@@ -463,15 +483,18 @@ class SilentAirDropApp: NSObject, NSApplicationDelegate {
                 continue
             }
 
-            let url = URL(fileURLWithPath: paths[index]).standardizedFileURL
-            guard url.deletingLastPathComponent().standardizedFileURL.path == downloadsPath.standardizedFileURL.path else {
+            let rawURL = URL(fileURLWithPath: paths[index]).standardizedFileURL
+            let parentPath = rawURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
+            guard parentPath == resolvedDownloadsPath else {
                 continue
             }
 
+            let url = canonicalDownloadURL(for: rawURL.lastPathComponent)
             var isDirectory: ObjCBool = false
             let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
-            if !exists || eventFlags & FSEventStreamEventFlags(kFSEventStreamEventFlagItemRemoved) != 0 {
-                // Rename events can include the old name as well as the final one.
+            if !exists {
+                // Rename or coalesced remove+create events can include the old name as well
+                // as the final one; treat as removed only when it no longer exists on disk.
                 knownDownloadPaths.remove(url.path)
                 recentDownloadCandidates.removeValue(forKey: url.path)
                 continue
@@ -510,7 +533,7 @@ class SilentAirDropApp: NSObject, NSApplicationDelegate {
             return
         }
 
-        let standardizedURLs = urls.map(\.standardizedFileURL)
+        let standardizedURLs = urls.map { canonicalDownloadURL(for: $0.lastPathComponent) }
         let currentPaths = Set(standardizedURLs.map(\.path))
         guard hasInitializedDownloadSnapshot else {
             knownDownloadPaths = currentPaths
@@ -575,77 +598,143 @@ class SilentAirDropApp: NSObject, NSApplicationDelegate {
             let files = recentFiles(at: now)
             let fileBehavior = files.isEmpty ? fileBehaviorPolicy.defaultBehavior : fileBehaviorPolicy.behavior(for: files)
 
-            let isRecentAirDrop = timeSinceFileChange >= 0 && timeSinceFileChange < 4.0
-            let isIdleRecent = timeSinceFileChange >= 0 && timeSinceFileChange < fileChangeWindow && idleAtActivation > 0.4
+            let hasRecentFiles = !files.isEmpty
+            let isRecentAirDrop = hasRecentFiles && timeSinceFileChange >= 0 && timeSinceFileChange < 4.0
+            let isIdleRecent = hasRecentFiles && timeSinceFileChange >= 0 && timeSinceFileChange < fileChangeWindow && idleAtActivation > 0.4
 
             if isEnabled && (isRecentAirDrop || isIdleRecent) && fileBehavior == .keepFinderClosed {
                 if let lastApp = lastValidApp,
+                   !lastApp.isTerminated,
                    let bid = lastApp.bundleIdentifier,
                    bid != "com.apple.finder",
                    bid != Bundle.main.bundleIdentifier {
-                    lastApp.activate(options: [.activateIgnoringOtherApps])
+                    ignoredActivation = (pid: lastApp.processIdentifier, until: now.addingTimeInterval(0.5))
+                    let activated: Bool
+                    if #available(macOS 14.0, *) {
+                        activated = lastApp.activate()
+                    } else {
+                        activated = lastApp.activate(options: [.activateIgnoringOtherApps])
+                    }
+                    if !activated {
+                        ignoredActivation = nil
+                        app.hide()
+                    }
                 } else {
                     app.hide()
                 }
-                self.closeDownloadsWindow(finder: app)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    self.closeDownloadsWindow(finder: app)
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                    self.closeDownloadsWindow(finder: app)
+                let generation = finderEvaluationGeneration
+                let isAXTrusted = AXIsProcessTrusted()
+                var closedAnyViaAX = self.closeDownloadsWindow(finder: app, allowAppleScriptFallback: !isAXTrusted)
+                if isAXTrusted {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak app] in
+                        guard let self,
+                              let finder = app,
+                              self.isEnabled,
+                              self.finderEvaluationGeneration == generation,
+                              !finder.isTerminated else {
+                            return
+                        }
+                        if self.closeDownloadsWindow(finder: finder, allowAppleScriptFallback: false) {
+                            closedAnyViaAX = true
+                        }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self, weak app] in
+                        guard let self,
+                              let finder = app,
+                              self.isEnabled,
+                              self.finderEvaluationGeneration == generation,
+                              !finder.isTerminated else {
+                            return
+                        }
+                        _ = self.closeDownloadsWindow(finder: finder, allowAppleScriptFallback: !closedAnyViaAX)
+                    }
                 }
                 consumeRecentDownloadCandidates()
             } else {
                 lastValidApp = app
             }
         } else {
-            finderEvaluationGeneration += 1
+            if let ignored = ignoredActivation,
+               ignored.pid == app.processIdentifier,
+               Date() <= ignored.until {
+                ignoredActivation = nil
+            } else {
+                ignoredActivation = nil
+                finderEvaluationGeneration += 1
+            }
             lastValidApp = app
         }
     }
 
-    private func closeDownloadsWindow(finder: NSRunningApplication) {
-        let finderElement = AXUIElementCreateApplication(finder.processIdentifier)
-        var windowsValue: AnyObject?
-        AXUIElementCopyAttributeValue(finderElement, kAXWindowsAttribute as CFString, &windowsValue)
-        
+    @discardableResult
+    private func closeDownloadsWindow(finder: NSRunningApplication, allowAppleScriptFallback: Bool) -> Bool {
         let localizedDownloads = FileManager.default.displayName(atPath: downloadsPath.path)
         var closedAny = false
-        
-        if let windows = windowsValue as? [AXUIElement] {
-            for window in windows {
-                var titleValue: AnyObject?
-                AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleValue)
-                let title = titleValue as? String ?? ""
-                if title == localizedDownloads || title == "Downloads" || title == "Загрузки" {
-                    var closeButtonVal: AnyObject?
-                    if AXUIElementCopyAttributeValue(window, kAXCloseButtonAttribute as CFString, &closeButtonVal) == .success,
-                       let closeButton = closeButtonVal {
-                        let res = AXUIElementPerformAction(closeButton as! AXUIElement, kAXPressAction as CFString)
-                        if res == .success {
-                            closedAny = true
+
+        if AXIsProcessTrusted() {
+            let finderElement = AXUIElementCreateApplication(finder.processIdentifier)
+            var windowsValue: AnyObject?
+            let windowsStatus = AXUIElementCopyAttributeValue(finderElement, kAXWindowsAttribute as CFString, &windowsValue)
+
+            if windowsStatus == .success, let windows = windowsValue as? [AXUIElement] {
+                for window in windows {
+                    var titleValue: AnyObject?
+                    guard AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleValue) == .success else {
+                        continue
+                    }
+                    let title = titleValue as? String ?? ""
+                    if title == localizedDownloads || title == "Downloads" || title == "Загрузки" {
+                        var closeButtonVal: AnyObject?
+                        if AXUIElementCopyAttributeValue(window, kAXCloseButtonAttribute as CFString, &closeButtonVal) == .success,
+                           let closeButtonVal,
+                           CFGetTypeID(closeButtonVal) == AXUIElementGetTypeID() {
+                            let closeButton = closeButtonVal as! AXUIElement
+                            let res = AXUIElementPerformAction(closeButton, kAXPressAction as CFString)
+                            if res == .success {
+                                closedAny = true
+                            }
                         }
                     }
                 }
             }
         }
 
-        if !closedAny {
-            let script = """
-            tell application "Finder"
-                repeat with w in (get every window)
-                    try
-                        set wn to name of w
-                        if wn is "\(localizedDownloads)" or wn is "Downloads" or wn is "Загрузки" then
-                            close w
-                        end if
-                    end try
-                end repeat
-            end tell
-            """
+        if !closedAny && allowAppleScriptFallback {
+            closeDownloadsWindowViaAppleScript(localizedDownloads: localizedDownloads)
+        }
+
+        return closedAny
+    }
+
+    private func escapeAppleScriptString(_ value: String) -> String {
+        return value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    private func closeDownloadsWindowViaAppleScript(localizedDownloads: String) {
+        let escapedDownloads = escapeAppleScriptString(localizedDownloads)
+        let script = """
+        tell application "Finder"
+            repeat with w in (get every window)
+                try
+                    set wn to name of w
+                    if wn is "\(escapedDownloads)" or wn is "Downloads" or wn is "Загрузки" then
+                        close w
+                    end if
+                end try
+            end repeat
+        end tell
+        """
+        appleScriptQueue.async {
             if let appleScript = NSAppleScript(source: script) {
                 var error: NSDictionary?
                 appleScript.executeAndReturnError(&error)
+                if let error {
+                    NSLog("SilentAirDrop: AppleScript failed to close Downloads window: %@", error)
+                }
+            } else {
+                NSLog("SilentAirDrop: Failed to create NSAppleScript for closing Downloads window")
             }
         }
     }
